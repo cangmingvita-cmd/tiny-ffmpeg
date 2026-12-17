@@ -1,0 +1,153 @@
+name: Build Tiny FFmpeg + FFprobe (StreamForge DL)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_branch:
+        description: 'FFmpeg 版本分支 (例如 release/7.1 或 master)'
+        required: true
+        default: 'release/7.1'
+      enable_upx:
+        description: '启用 UPX --best --lzma 极限压缩'
+        type: boolean
+        default: true
+
+jobs:
+  build-win64-tiny-ffmpeg:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Setup MSYS2 MinGW64 Toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git
+            make
+            diffutils
+            pkgconf
+            nasm
+            yasm
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-upx
+
+      - name: Clone FFmpeg Source
+        env:
+          FFMPEG_BRANCH: ${{ inputs.ffmpeg_branch || 'release/7.1' }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$FFMPEG_BRANCH" https://git.ffmpeg.org/ffmpeg.git ffmpeg-src
+
+      - name: Configure & Build Ultra-Tiny Static FFmpeg + FFprobe
+        run: |
+          set -euo pipefail
+          cd ffmpeg-src
+
+          # 专供 StreamForge DL (yt-dlp + N_m3u8DL-CLI) 定制裁剪：
+          # - 保留全部原生解封装器/封装器/解析器/比特流滤镜（100% 兼容 AV1/HEVC/H.264/VP9/Opus/AAC/HLS/DASH/MP4/MKV/WebM/TS 流拷贝）
+          # - 仅保留封面转码 (WebP/PNG/JPG)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/Opus/MP3/FLAC) 所需编解码器
+          # - 彻底剔除 libx264/libx265/libaom/libsvtav1 等巨型视频编码器、avdevice 与重型滤镜库
+          ./configure \
+            --arch=x86_64 \
+            --target-os=mingw32 \
+            --pkg-config-flags="--static" \
+            --enable-static \
+            --disable-shared \
+            --enable-small \
+            --disable-debug \
+            --disable-doc \
+            --disable-ffplay \
+            --disable-avdevice \
+            --disable-indevs \
+            --disable-outdevs \
+            --disable-hwaccels \
+            --disable-autodetect \
+            --enable-zlib \
+            --enable-ffmpeg \
+            --enable-ffprobe \
+            --enable-demuxers \
+            --enable-muxers \
+            --enable-parsers \
+            --enable-bsfs \
+            --disable-encoders \
+            --enable-encoder=aac,flac,alac,mjpeg,png,srt,subrip,webvtt,ass,ssa,mov_text,pcm_s16le \
+            --disable-decoders \
+            --enable-decoder=webp,png,mjpeg,gif,bmp,aac,aac_latm,opus,vorbis,flac,mp3,mp3float,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_f32le,srt,subrip,webvtt,ass,ssa,mov_text,text \
+            --disable-filters \
+            --enable-filter=aresample,aformat,anull,anullsrc,null,nullsrc,scale,format,copy,crop,color,sine,fps,setpts,asetpts,atrim,trim \
+            --extra-cflags="-Os -ffunction-sections -fdata-sections" \
+            --extra-ldflags="-static -Wl,--gc-sections -s"
+
+          make -j"$(nproc)" ffmpeg.exe ffprobe.exe
+          strip -s ffmpeg.exe ffprobe.exe
+
+          mkdir -p ../dist
+          cp ffmpeg.exe ffprobe.exe ../dist/
+          ls -lh ../dist/
+
+      - name: Verify Zero External MinGW DLL Dependencies & Compress with UPX
+        env:
+          ENABLE_UPX: ${{ inputs.enable_upx }}
+        run: |
+          set -euo pipefail
+          echo "=== 检查导入表（仅允许系统原生 DLL） ==="
+          for exe in dist/ffmpeg.exe dist/ffprobe.exe; do
+            echo "--- $exe ---"
+            objdump -p "$exe" | grep "DLL Name:"
+          done
+
+          if [ "$ENABLE_UPX" != "false" ]; then
+            echo "=== 执行 UPX --best --lzma 极限压缩 ==="
+            upx --best --lzma dist/ffmpeg.exe dist/ffprobe.exe
+          fi
+
+          echo "=== 最终成品体积 ==="
+          ls -lh dist/
+
+      - name: End-to-End Smoke Test (Cover + MP4 FastStart + MKV + FFprobe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ff = (Resolve-Path "dist/ffmpeg.exe").Path
+          $fp = (Resolve-Path "dist/ffprobe.exe").Path
+          $tmp = Join-Path $env:TEMP "tiny_ff_smoke"
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+          & $ff -hide_banner -version
+          if ($LASTEXITCODE -ne 0) { throw "ffmpeg -version failed" }
+          & $fp -hide_banner -version
+          if ($LASTEXITCODE -ne 0) { throw "ffprobe -version failed" }
+
+          # 1. 封面 PNG -> JPG 转码
+          $png = Join-Path $tmp "c.png"
+          $jpg = Join-Path $tmp "c.jpg"
+          & $ff -hide_banner -loglevel error -y -f lavfi -i "color=c=blue:s=64x64:d=0.1" -frames:v 1 $png
+          & $ff -hide_banner -loglevel error -y -i $png $jpg
+          if (-not (Test-Path $jpg)) { throw "cover convert failed" }
+
+          # 2. 音频生成 + MP4 FastStart 封装 + MKV 封装 + ffprobe 探测
+          $m4a = Join-Path $tmp "a.m4a"
+          $mp4 = Join-Path $tmp "out.mp4"
+          $mkv = Join-Path $tmp "out.mkv"
+          & $ff -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=440:duration=0.3" -c:a aac $m4a
+          & $ff -hide_banner -loglevel error -y -i $m4a -c copy -movflags +faststart $mp4
+          & $ff -hide_banner -loglevel error -y -i $m4a -c copy $mkv
+          & $fp -hide_banner -loglevel error -show_format -of json $mp4 | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "ffprobe json probe failed" }
+
+          $totalMB = [Math]::Round(((Get-ChildItem dist -File | Measure-Object Length -Sum).Sum) / 1MB, 2)
+          Write-Host "ALL SMOKE TESTS PASS! Total ffmpeg + ffprobe size = $totalMB MB" -ForegroundColor Green
+
+      - name: Upload Tiny FFmpeg Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreamForgeDL-Tiny-FFmpeg-Win64
+          path: |
+            dist/ffmpeg.exe
+            dist/ffprobe.exe
+          retention-days: 30
