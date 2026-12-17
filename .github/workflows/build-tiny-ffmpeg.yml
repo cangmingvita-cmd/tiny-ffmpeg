@@ -84,11 +84,9 @@ jobs:
           cd ffmpeg-src
 
           # 专供 StreamForge DL (yt-dlp + N_m3u8DL-CLI) 的 Win64 交叉静态裁剪构建：
-          # - 使用 Ubuntu 稳定版 gcc-mingw-w64-x86-64-win32，彻底脱离 MSYS2 滚动更新与慢速编译
-          # - 强制 Win32 原生线程 + 纯静态 libz.a，确保零非系统外部 DLL 依赖
+          # - 使用 Ubuntu 稳定版 gcc-mingw-w64-x86-64-win32 + Win32 原生线程 + 纯静态 libz.a，零非系统外部 DLL 依赖
           # - 保留全部原生解封装器/封装器/码流解析器/比特流滤镜（完整支持 AV1/HEVC/H.264/VP9/Opus/AAC/HLS/DASH/MP4/MKV/WebM/TS 流拷贝）
           # - 保留封面转码 (WebP/PNG/JPG/BMP)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/FLAC/ALAC) 编解码器
-          # - 显式保留核心滤镜图节点 (buffer/buffersink/abuffer/abuffersink) 防止转码流水线缺失
           ./configure \
             --arch=x86_64 \
             --target-os=mingw32 \
@@ -140,11 +138,6 @@ jobs:
           ENABLE_UPX: ${{ inputs.enable_upx }}
         run: |
           set -euo pipefail
-          {
-            echo "### Cross-Compile Build Report"
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-
           for exe in stage/raw/ffmpeg.exe stage/raw/ffprobe.exe; do
             echo "=== DLL Import Check: $exe ==="
             dlls=$(x86_64-w64-mingw32-objdump -p "$exe" | grep "DLL Name:" || true)
@@ -225,16 +218,29 @@ jobs:
             try {
               # 1. Version check
               $r1 = Invoke-SafeBin $ff @("-hide_banner", "-version")
-              if ($r1.ExitCode -ne 0) { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffmpeg -version failed: $($r1.StdErr)" } }
+              if ($r1.ExitCode -ne 0) { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffmpeg -version failed (rc=$($r1.ExitCode)): $($r1.StdErr)" } }
               $r2 = Invoke-SafeBin $fp @("-hide_banner", "-version")
-              if ($r2.ExitCode -ne 0) { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffprobe -version failed: $($r2.StdErr)" } }
+              if ($r2.ExitCode -ne 0) { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffprobe -version failed (rc=$($r2.ExitCode)): $($r2.StdErr)" } }
 
-              # 2. Key codec & parser assertions (WebP cover + AV1/Opus stream copy)
+              # 2. Key capability checks using ONLY valid FFmpeg CLI listing options (-decoders / -bsfs / -muxers / -demuxers)
               $dec = Invoke-SafeBin $ff @("-hide_banner", "-decoders")
-              if ($dec.StdOut -notmatch "\bwebp\b") { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] webp decoder missing" } }
-              $prs = Invoke-SafeBin $ff @("-hide_banner", "-parsers")
-              if (($prs.StdOut -notmatch "\bav1\b") -or ($prs.StdOut -notmatch "\bopus\b")) {
-                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] av1 or opus parser missing" }
+              if (($dec.ExitCode -ne 0) -or ($dec.StdOut -notmatch "\bwebp\b")) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] webp decoder check failed (rc=$($dec.ExitCode)): $($dec.StdErr)" }
+              }
+
+              $bsfs = Invoke-SafeBin $ff @("-hide_banner", "-bsfs")
+              if (($bsfs.ExitCode -ne 0) -or ($bsfs.StdOut -notmatch "\baac_adtstoasc\b") -or ($bsfs.StdOut -notmatch "\bav1_metadata\b")) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] bsf check (aac_adtstoasc/av1_metadata) failed (rc=$($bsfs.ExitCode)): $($bsfs.StdErr)" }
+              }
+
+              $mux = Invoke-SafeBin $ff @("-hide_banner", "-muxers")
+              if (($mux.ExitCode -ne 0) -or ($mux.StdOut -notmatch "\bmp4\b") -or ($mux.StdOut -notmatch "\bmatroska\b")) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] muxer check (mp4/matroska) failed (rc=$($mux.ExitCode)): $($mux.StdErr)" }
+              }
+
+              $demux = Invoke-SafeBin $ff @("-hide_banner", "-demuxers")
+              if (($demux.ExitCode -ne 0) -or ($demux.StdOut -notmatch "\bhls\b") -or ($demux.StdOut -notmatch "\bmatroska\b")) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] demuxer check (hls/matroska) failed (rc=$($demux.ExitCode)): $($demux.StdErr)" }
               }
 
               # 3. Pure binary 16x16 24-bit BMP -> JPG & PNG cover test
@@ -264,11 +270,11 @@ jobs:
 
               $rJpg = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, "-frames:v", "1", "-update", "1", "-q:v", "2", $jpg)
               if (($rJpg.ExitCode -ne 0) -or (-not (Test-Path $jpg))) {
-                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] BMP->JPG failed: $($rJpg.StdErr)" }
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] BMP->JPG failed (rc=$($rJpg.ExitCode)): $($rJpg.StdErr)" }
               }
               $rPng = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, "-frames:v", "1", "-update", "1", $png)
               if (($rPng.ExitCode -ne 0) -or (-not (Test-Path $png))) {
-                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] BMP->PNG failed: $($rPng.StdErr)" }
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] BMP->PNG failed (rc=$($rPng.ExitCode)): $($rPng.StdErr)" }
               }
 
               # 4. Pure binary 0.3s WAV -> AAC -> MP4 FastStart & MKV mux + ffprobe JSON probe
@@ -301,19 +307,19 @@ jobs:
 
               $rAac = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $wav, "-c:a", "aac", $m4a)
               if (($rAac.ExitCode -ne 0) -or (-not (Test-Path $m4a))) {
-                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] WAV->M4A failed: $($rAac.StdErr)" }
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] WAV->M4A failed (rc=$($rAac.ExitCode)): $($rAac.StdErr)" }
               }
               $rMp4 = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", "-movflags", "+faststart", $mp4)
               if (($rMp4.ExitCode -ne 0) -or (-not (Test-Path $mp4))) {
-                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] MP4 FastStart failed: $($rMp4.StdErr)" }
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] MP4 FastStart failed (rc=$($rMp4.ExitCode)): $($rMp4.StdErr)" }
               }
               $rMkv = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", $mkv)
               if (($rMkv.ExitCode -ne 0) -or (-not (Test-Path $mkv))) {
-                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] MKV Mux failed: $($rMkv.StdErr)" }
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] MKV Mux failed (rc=$($rMkv.ExitCode)): $($rMkv.StdErr)" }
               }
               $rPrb = Invoke-SafeBin $fp @("-hide_banner", "-loglevel", "error", "-show_format", "-of", "json", $mp4)
               if ($rPrb.ExitCode -ne 0) {
-                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffprobe JSON failed: $($rPrb.StdErr)" }
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffprobe JSON failed (rc=$($rPrb.ExitCode)): $($rPrb.StdErr)" }
               }
 
               return [PSCustomObject]@{ Ok=$true; Msg="OK" }
@@ -341,6 +347,7 @@ jobs:
           if ([string]::IsNullOrEmpty($chosenDir)) {
             $resRaw = Test-FfmpegPair "stage/raw" "RAW"
             if (-not $resRaw.Ok) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Smoke Test Failed`n`n``````text`n$($resRaw.Msg)`n``````"
               Write-Error $resRaw.Msg
               exit 1
             }
