@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_branch:
-        description: 'FFmpeg 版本分支 (例如 release/7.1 或 master)'
+        description: 'FFmpeg 分支或标签 (默认 master，兼容最新 GCC 16 与 AV1/Opus)'
         required: true
-        default: 'release/7.1'
+        default: 'master'
       enable_upx:
         description: '启用 UPX --best --lzma 极限压缩'
         type: boolean
@@ -20,38 +20,43 @@ jobs:
         shell: msys2 {0}
 
     steps:
-      - name: Setup MSYS2 MinGW64 Toolchain
+      - name: Setup MSYS2 UCRT64 Toolchain
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
             make
             diffutils
-            pkgconf
-            nasm
-            yasm
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-zlib
-            mingw-w64-x86_64-upx
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-upx
 
-      - name: Clone FFmpeg Source
+      - name: Clone FFmpeg Source (GitHub Mirror First)
         env:
-          FFMPEG_BRANCH: ${{ inputs.ffmpeg_branch || 'release/7.1' }}
+          FFMPEG_BRANCH: ${{ inputs.ffmpeg_branch || 'master' }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$FFMPEG_BRANCH" https://git.ffmpeg.org/ffmpeg.git ffmpeg-src
+          if ! git clone --depth 1 --branch "$FFMPEG_BRANCH" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src; then
+            echo "GitHub 镜像拉取失败，回退官方源..."
+            rm -rf ffmpeg-src
+            git clone --depth 1 --branch "$FFMPEG_BRANCH" https://git.ffmpeg.org/ffmpeg.git ffmpeg-src
+          fi
+          git -C ffmpeg-src log -1 --oneline
 
       - name: Configure & Build Ultra-Tiny Static FFmpeg + FFprobe
         run: |
           set -euo pipefail
           cd ffmpeg-src
 
-          # 专供 StreamForge DL (yt-dlp + N_m3u8DL-CLI) 定制裁剪：
-          # - 保留全部原生解封装器/封装器/解析器/比特流滤镜（100% 兼容 AV1/HEVC/H.264/VP9/Opus/AAC/HLS/DASH/MP4/MKV/WebM/TS 流拷贝）
-          # - 仅保留封面转码 (WebP/PNG/JPG)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/Opus/MP3/FLAC) 所需编解码器
-          # - 彻底剔除 libx264/libx265/libaom/libsvtav1 等巨型视频编码器、avdevice 与重型滤镜库
+          # 专供 StreamForge DL (yt-dlp + N_m3u8DL-CLI) 的 UCRT64 静态裁剪构建：
+          # - 使用原生 Win32 线程 (--disable-pthreads --enable-w32threads)，彻底消除 libwinpthread-1.dll 依赖
+          # - 保留全部原生解封装器/封装器/码流解析器/比特流滤镜（完整支持 AV1/HEVC/H.264/VP9/Opus/AAC/HLS/DASH/MP4/MKV/WebM/TS 流拷贝）
+          # - 仅保留封面转码 (WebP/PNG/JPG)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/FLAC/ALAC) 所需编解码器
+          # - 彻底剔除巨型视频编码器、avdevice 与重型滤镜，使双文件总体积压至 ~6-9 MB
           ./configure \
             --arch=x86_64 \
             --target-os=mingw32 \
@@ -67,6 +72,8 @@ jobs:
             --disable-outdevs \
             --disable-hwaccels \
             --disable-autodetect \
+            --disable-pthreads \
+            --enable-w32threads \
             --enable-zlib \
             --enable-ffmpeg \
             --enable-ffprobe \
@@ -81,29 +88,43 @@ jobs:
             --disable-filters \
             --enable-filter=aresample,aformat,anull,anullsrc,null,nullsrc,scale,format,copy,crop,color,sine,fps,setpts,asetpts,atrim,trim \
             --extra-cflags="-Os -ffunction-sections -fdata-sections" \
-            --extra-ldflags="-static -Wl,--gc-sections -s"
+            --extra-ldflags="-static -Wl,--gc-sections -s" \
+            || { echo "=== configure 失败，输出 config.log 末尾 ==="; tail -n 80 ffbuild/config.log; exit 1; }
 
           make -j"$(nproc)" ffmpeg.exe ffprobe.exe
           strip -s ffmpeg.exe ffprobe.exe
 
-          mkdir -p ../dist
+          mkdir -p ../dist ../dist-raw
           cp ffmpeg.exe ffprobe.exe ../dist/
+          cp ffmpeg.exe ffprobe.exe ../dist-raw/
+          echo "=== 未压缩体积 ==="
           ls -lh ../dist/
 
-      - name: Verify Zero External MinGW DLL Dependencies & Compress with UPX
+      - name: Verify Zero External DLLs & Compress with UPX
         env:
           ENABLE_UPX: ${{ inputs.enable_upx }}
         run: |
           set -euo pipefail
-          echo "=== 检查导入表（仅允许系统原生 DLL） ==="
+          echo "=== 检查导入表（仅允许 Windows 系统原生 DLL） ==="
           for exe in dist/ffmpeg.exe dist/ffprobe.exe; do
             echo "--- $exe ---"
-            objdump -p "$exe" | grep "DLL Name:"
+            dlls=$(objdump -p "$exe" | grep "DLL Name:" || true)
+            echo "$dlls"
+            if echo "$dlls" | grep -qiE "libgcc|libstdc|libwinpthread|zlib1|msys-"; then
+              echo "错误：$exe 仍包含非系统外部 DLL 依赖！"
+              exit 1
+            fi
           done
 
           if [ "$ENABLE_UPX" != "false" ]; then
-            echo "=== 执行 UPX --best --lzma 极限压缩 ==="
-            upx --best --lzma dist/ffmpeg.exe dist/ffprobe.exe
+            echo "=== 执行 UPX 极限压缩 (--best --lzma，失败自动回退 -9) ==="
+            for exe in dist/ffmpeg.exe dist/ffprobe.exe; do
+              if ! upx --best --lzma "$exe"; then
+                echo "$exe 的 --best --lzma 压缩失败，回退 -9 重试..."
+                cp "dist-raw/$(basename "$exe")" "$exe"
+                upx -9 "$exe" || cp "dist-raw/$(basename "$exe")" "$exe"
+              fi
+            done
           fi
 
           echo "=== 最终成品体积 ==="
@@ -130,7 +151,7 @@ jobs:
           & $ff -hide_banner -loglevel error -y -i $png $jpg
           if (-not (Test-Path $jpg)) { throw "cover convert failed" }
 
-          # 2. 音频生成 + MP4 FastStart 封装 + MKV 封装 + ffprobe 探测
+          # 2. 音频生成 + MP4 FastStart 封装 + MKV 封装 + ffprobe JSON 探测
           $m4a = Join-Path $tmp "a.m4a"
           $mp4 = Join-Path $tmp "out.mp4"
           $mkv = Join-Path $tmp "out.mkv"
@@ -140,8 +161,10 @@ jobs:
           & $fp -hide_banner -loglevel error -show_format -of json $mp4 | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "ffprobe json probe failed" }
 
-          $totalMB = [Math]::Round(((Get-ChildItem dist -File | Measure-Object Length -Sum).Sum) / 1MB, 2)
-          Write-Host "ALL SMOKE TESTS PASS! Total ffmpeg + ffprobe size = $totalMB MB" -ForegroundColor Green
+          $ffMB = [Math]::Round((Get-Item $ff).Length / 1MB, 2)
+          $fpMB = [Math]::Round((Get-Item $fp).Length / 1MB, 2)
+          $totalMB = [Math]::Round(($ffMB + $fpMB), 2)
+          Write-Host "ALL SMOKE TESTS PASS! ffmpeg.exe=$ffMB MB, ffprobe.exe=$fpMB MB, Total=$totalMB MB" -ForegroundColor Green
 
       - name: Upload Tiny FFmpeg Artifact
         uses: actions/upload-artifact@v4
