@@ -4,40 +4,69 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_branch:
-        description: 'FFmpeg 分支或标签 (默认 master，兼容最新 GCC 与 AV1/Opus)'
+        description: 'FFmpeg 稳定分支 (默认 release/7.1，完整支持 AV1/Opus/WebP)'
         required: true
-        default: 'master'
+        default: 'release/7.1'
       enable_upx:
-        description: '启用 UPX --best --lzma 极限压缩'
+        description: '启用 UPX --best --lzma 极限压缩（Windows 实测异常时自动回退）'
         type: boolean
         default: true
 
 jobs:
   build-win64-tiny-ffmpeg:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: msys2 {0}
+    name: Cross-Compile Win64 Static FFmpeg (Ubuntu MinGW-w64)
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Setup MSYS2 UCRT64 Toolchain
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            git
-            make
-            diffutils
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-nasm
-            mingw-w64-ucrt-x86_64-zlib
-            mingw-w64-ucrt-x86_64-upx
+      - name: Install MinGW-w64 (Win32 Threads) & Build Tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git \
+            make \
+            nasm \
+            pkg-config \
+            gcc-mingw-w64-x86-64-win32 \
+            binutils-mingw-w64-x86-64 \
+            upx-ucl
+          x86_64-w64-mingw32-gcc-win32 --version
+          upx --version | head -n 2
 
-      - name: Clone FFmpeg Source (GitHub Mirror First)
+      - name: Build Pure Static zlib (Zero zlib1.dll Dependency)
+        run: |
+          set -euo pipefail
+          PREFIX="$PWD/deps"
+          mkdir -p "$PREFIX/include" "$PREFIX/lib/pkgconfig"
+
+          git clone --depth 1 --branch v1.3.1 https://github.com/madler/zlib.git zlib-src
+          cd zlib-src
+          make -f win32/Makefile.gcc \
+            PREFIX=x86_64-w64-mingw32- \
+            CC=x86_64-w64-mingw32-gcc-win32 \
+            AR=x86_64-w64-mingw32-ar \
+            CFLAGS="-O2 -Os" \
+            -j"$(nproc)" libz.a
+
+          cp zlib.h zconf.h "$PREFIX/include/"
+          cp libz.a "$PREFIX/lib/"
+          cat > "$PREFIX/lib/pkgconfig/zlib.pc" <<EOF
+          prefix=$PREFIX
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: zlib
+          Description: zlib compression library
+          Version: 1.3.1
+          Libs: -L\${libdir} -lz
+          Cflags: -I\${includedir}
+          EOF
+          ls -lh "$PREFIX/lib/libz.a"
+
+      - name: Clone FFmpeg Source
         env:
-          FFMPEG_BRANCH: ${{ inputs.ffmpeg_branch || 'master' }}
+          FFMPEG_BRANCH: ${{ inputs.ffmpeg_branch || 'release/7.1' }}
         run: |
           set -euo pipefail
           if ! git clone --depth 1 --branch "$FFMPEG_BRANCH" https://github.com/FFmpeg/FFmpeg.git ffmpeg-src; then
@@ -50,17 +79,24 @@ jobs:
       - name: Configure & Build Ultra-Tiny Static FFmpeg + FFprobe
         run: |
           set -euo pipefail
+          PREFIX="$PWD/deps"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
           cd ffmpeg-src
 
-          # 专供 StreamForge DL (yt-dlp + N_m3u8DL-CLI) 的 UCRT64 静态裁剪构建：
-          # - 使用原生 Win32 线程 (--disable-pthreads --enable-w32threads)，彻底消除 libwinpthread-1.dll 依赖
+          # 专供 StreamForge DL (yt-dlp + N_m3u8DL-CLI) 的 Win64 交叉静态裁剪构建：
+          # - 使用 Ubuntu 稳定版 gcc-mingw-w64-x86-64-win32，彻底脱离 MSYS2 滚动更新与慢速编译
+          # - 强制 Win32 原生线程 + 纯静态 libz.a，确保零非系统外部 DLL 依赖
           # - 保留全部原生解封装器/封装器/码流解析器/比特流滤镜（完整支持 AV1/HEVC/H.264/VP9/Opus/AAC/HLS/DASH/MP4/MKV/WebM/TS 流拷贝）
-          # - 仅保留封面转码 (WebP/PNG/JPG/BMP)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/FLAC/ALAC) 所需编解码器
-          # - 彻底剔除巨型视频编码器、avdevice 与重型滤镜，使双文件总体积压至 ~6-9 MB
+          # - 保留封面转码 (WebP/PNG/JPG/BMP)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/FLAC/ALAC) 编解码器
+          # - 显式保留核心滤镜图节点 (buffer/buffersink/abuffer/abuffersink) 防止转码流水线缺失
           ./configure \
             --arch=x86_64 \
             --target-os=mingw32 \
+            --cross-prefix=x86_64-w64-mingw32- \
+            --cc=x86_64-w64-mingw32-gcc-win32 \
+            --pkg-config=pkg-config \
             --pkg-config-flags="--static" \
+            --enable-cross-compile \
             --enable-static \
             --disable-shared \
             --enable-small \
@@ -86,147 +122,254 @@ jobs:
             --disable-decoders \
             --enable-decoder=webp,png,mjpeg,gif,bmp,aac,aac_latm,opus,vorbis,flac,mp3,mp3float,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_f32le,srt,subrip,webvtt,ass,ssa,mov_text,text \
             --disable-filters \
-            --enable-filter=aresample,aformat,anull,null,scale,format,copy,crop,fps,setpts,asetpts,atrim,trim \
-            --extra-cflags="-Os -ffunction-sections -fdata-sections" \
-            --extra-ldflags="-static -static-libgcc -Wl,--gc-sections -s" \
-            || { echo "=== configure 失败，输出 config.log 末尾 ==="; tail -n 80 ffbuild/config.log; exit 1; }
+            --enable-filter=buffer,buffersink,abuffer,abuffersink,aresample,aformat,anull,null,scale,format,copy,crop,fps,setpts,asetpts,atrim,trim,hflip,vflip,transpose,rotate \
+            --extra-cflags="-Os -I$PREFIX/include -ffunction-sections -fdata-sections" \
+            --extra-ldflags="-static -static-libgcc -L$PREFIX/lib -Wl,--gc-sections -s" \
+            || { echo "=== configure 失败，输出 config.log 末尾 80 行 ==="; tail -n 80 ffbuild/config.log; exit 1; }
 
           make -j"$(nproc)" ffmpeg.exe ffprobe.exe
-          strip -s ffmpeg.exe ffprobe.exe
+          x86_64-w64-mingw32-strip -s ffmpeg.exe ffprobe.exe
 
-          mkdir -p ../dist ../dist-raw
-          cp ffmpeg.exe ffprobe.exe ../dist/
-          cp ffmpeg.exe ffprobe.exe ../dist-raw/
-          echo "=== 未压缩体积 ==="
-          ls -lh ../dist/
+          mkdir -p ../stage/raw ../stage/upx
+          cp ffmpeg.exe ffprobe.exe ../stage/raw/
+          cp ffmpeg.exe ffprobe.exe ../stage/upx/
+          ls -lh ../stage/raw/
 
-      - name: Verify Zero External DLLs & Compress with UPX
+      - name: Verify Zero External DLLs & Prepare UPX Variant
         env:
           ENABLE_UPX: ${{ inputs.enable_upx }}
         run: |
           set -euo pipefail
-          echo "=== 检查导入表（仅允许 Windows 系统原生 DLL） ==="
-          for exe in dist/ffmpeg.exe dist/ffprobe.exe; do
-            echo "--- $exe ---"
-            dlls=$(objdump -p "$exe" | grep "DLL Name:" || true)
+          {
+            echo "### Cross-Compile Build Report"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for exe in stage/raw/ffmpeg.exe stage/raw/ffprobe.exe; do
+            echo "=== DLL Import Check: $exe ==="
+            dlls=$(x86_64-w64-mingw32-objdump -p "$exe" | grep "DLL Name:" || true)
             echo "$dlls"
-            if echo "$dlls" | grep -qiE "libgcc|libstdc|libwinpthread|zlib1|msys-"; then
-              echo "错误：$exe 仍包含非系统外部 DLL 依赖！"
+            if echo "$dlls" | grep -qiE "libgcc|libstdc|libwinpthread|zlib1|msys-|libmcfgthread"; then
+              echo "错误：$exe 包含非 Windows 原生外部 DLL 依赖！"
               exit 1
             fi
           done
 
           if [ "$ENABLE_UPX" != "false" ]; then
             echo "=== 执行 UPX 极限压缩 (--best --lzma，失败自动回退 -9) ==="
-            for exe in dist/ffmpeg.exe dist/ffprobe.exe; do
-              if ! upx --best --lzma "$exe"; then
-                echo "$exe 的 --best --lzma 压缩失败，回退 -9 重试..."
-                cp "dist-raw/$(basename "$exe")" "$exe"
-                upx -9 "$exe" || cp "dist-raw/$(basename "$exe")" "$exe"
+            for name in ffmpeg.exe ffprobe.exe; do
+              if ! upx --best --lzma "stage/upx/$name"; then
+                echo "$name 的 --best --lzma 失败，回退 -9 重试..."
+                cp "stage/raw/$name" "stage/upx/$name"
+                upx -9 "stage/upx/$name" || cp "stage/raw/$name" "stage/upx/$name"
               fi
             done
           fi
 
-          echo "=== 最终成品体积 ==="
-          ls -lh dist/
+          echo "=== Raw vs UPX Size Comparison ==="
+          ls -lh stage/raw/ stage/upx/
 
-      - name: End-to-End Smoke Test (No-lavfi Cover + MP4 FastStart + MKV + FFprobe)
+      - name: Upload Intermediate Binaries for Windows Verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: intermediate-win64-binaries
+          path: stage/
+          retention-days: 1
+
+  verify-and-publish-on-windows:
+    name: Native Windows Smoke Test & Publish Artifact
+    needs: build-win64-tiny-ffmpeg
+    runs-on: windows-latest
+
+    steps:
+      - name: Download Built Binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: intermediate-win64-binaries
+          path: stage
+
+      - name: Native Windows End-to-End Smoke Test (With Automatic UPX Fallback)
         shell: pwsh
+        env:
+          ENABLE_UPX: ${{ inputs.enable_upx }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $ff = (Resolve-Path "dist/ffmpeg.exe").Path
-          $fp = (Resolve-Path "dist/ffprobe.exe").Path
-          $tmp = Join-Path $env:TEMP "tiny_ff_smoke"
-          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          $ErrorActionPreference = "Continue"
 
-          function Assert-Run([string]$Exe, [string[]]$CliArgs, [string]$Label) {
-            $output = & $Exe @CliArgs 2>&1
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "[$Label] 失败，输出：" -ForegroundColor Red
-              $output | ForEach-Object { Write-Host $_ }
-              throw "$Label failed with exit code $LASTEXITCODE"
+          function Invoke-SafeBin([string]$Exe, [string[]]$CliArgs) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $Exe
+            $psi.Arguments = ($CliArgs | ForEach-Object {
+              if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+            }) -join " "
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            $p.WaitForExit()
+            return [PSCustomObject]@{
+              ExitCode = $p.ExitCode
+              StdOut   = $outTask.Result
+              StdErr   = $errTask.Result
             }
-            return ($output -join "`n")
           }
 
-          Assert-Run $ff @("-hide_banner", "-version") "ffmpeg -version" | Out-Null
-          Assert-Run $fp @("-hide_banner", "-version") "ffprobe -version" | Out-Null
+          function Test-FfmpegPair([string]$DirPath, [string]$Tag) {
+            $ff = (Resolve-Path (Join-Path $DirPath "ffmpeg.exe")).Path
+            $fp = (Resolve-Path (Join-Path $DirPath "ffprobe.exe")).Path
+            $tmp = Join-Path $env:TEMP ("tiny_ff_smoke_" + [Guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
-          # 校验关键编解码器/解析器已编入（WebP 封面解码 + AV1/Opus 解析）
-          $decoders = Assert-Run $ff @("-hide_banner", "-decoders") "ffmpeg -decoders"
-          if ($decoders -notmatch "\bwebp\b") { throw "webp decoder missing" }
-          $parsers = Assert-Run $ff @("-hide_banner", "-parsers") "ffmpeg -parsers"
-          if ($parsers -notmatch "\bav1\b" -or $parsers -notmatch "\bopus\b") { throw "av1/opus parser missing" }
+            try {
+              # 1. Version check
+              $r1 = Invoke-SafeBin $ff @("-hide_banner", "-version")
+              if ($r1.ExitCode -ne 0) { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffmpeg -version failed: $($r1.StdErr)" } }
+              $r2 = Invoke-SafeBin $fp @("-hide_banner", "-version")
+              if ($r2.ExitCode -ne 0) { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffprobe -version failed: $($r2.StdErr)" } }
 
-          # 1. 纯内存生成 16x16 24-bit BMP（完全不依赖已裁剪的 avdevice/lavfi）并验证转 JPG/PNG
-          $bmp = Join-Path $tmp "c.bmp"
-          $jpg = Join-Path $tmp "c.jpg"
-          $png = Join-Path $tmp "c.png"
-          $ms = New-Object IO.MemoryStream
-          $bw = New-Object IO.BinaryWriter($ms)
-          $bw.Write([Text.Encoding]::ASCII.GetBytes("BM"))
-          $bw.Write([int](54 + 16 * 16 * 3))
-          $bw.Write([int]0)
-          $bw.Write([int]54)
-          $bw.Write([int]40)
-          $bw.Write([int]16)
-          $bw.Write([int]16)
-          $bw.Write([int16]1)
-          $bw.Write([int16]24)
-          $bw.Write([int]0)
-          $bw.Write([int](16 * 16 * 3))
-          $bw.Write([int]2835)
-          $bw.Write([int]2835)
-          $bw.Write([int]0)
-          $bw.Write([int]0)
-          for ($i = 0; $i -lt 16 * 16; $i++) { $bw.Write([byte]220); $bw.Write([byte]120); $bw.Write([byte]40) }
-          [IO.File]::WriteAllBytes($bmp, $ms.ToArray())
-          $bw.Dispose(); $ms.Dispose()
+              # 2. Key codec & parser assertions (WebP cover + AV1/Opus stream copy)
+              $dec = Invoke-SafeBin $ff @("-hide_banner", "-decoders")
+              if ($dec.StdOut -notmatch "\bwebp\b") { return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] webp decoder missing" } }
+              $prs = Invoke-SafeBin $ff @("-hide_banner", "-parsers")
+              if (($prs.StdOut -notmatch "\bav1\b") -or ($prs.StdOut -notmatch "\bopus\b")) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] av1 or opus parser missing" }
+              }
 
-          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, $jpg) "BMP->JPG" | Out-Null
-          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, $png) "BMP->PNG" | Out-Null
-          if (-not (Test-Path $jpg) -or -not (Test-Path $png)) { throw "cover convert output missing" }
+              # 3. Pure binary 16x16 24-bit BMP -> JPG & PNG cover test
+              $bmp = Join-Path $tmp "c.bmp"
+              $jpg = Join-Path $tmp "c.jpg"
+              $png = Join-Path $tmp "c.png"
+              $ms = New-Object IO.MemoryStream
+              $bw = New-Object IO.BinaryWriter($ms)
+              $bw.Write([Text.Encoding]::ASCII.GetBytes("BM"))
+              $bw.Write([int](54 + 16 * 16 * 3))
+              $bw.Write([int]0)
+              $bw.Write([int]54)
+              $bw.Write([int]40)
+              $bw.Write([int]16)
+              $bw.Write([int]16)
+              $bw.Write([int16]1)
+              $bw.Write([int16]24)
+              $bw.Write([int]0)
+              $bw.Write([int](16 * 16 * 3))
+              $bw.Write([int]2835)
+              $bw.Write([int]2835)
+              $bw.Write([int]0)
+              $bw.Write([int]0)
+              for ($i = 0; $i -lt 256; $i++) { $bw.Write([byte]220); $bw.Write([byte]120); $bw.Write([byte]40) }
+              [IO.File]::WriteAllBytes($bmp, $ms.ToArray())
+              $bw.Dispose(); $ms.Dispose()
 
-          # 2. 纯内存生成 0.3s 44.1kHz 16-bit 单声道 WAV 并验证 AAC 编码 + MP4 FastStart + MKV 混流 + ffprobe JSON
-          $wav = Join-Path $tmp "a.wav"
-          $m4a = Join-Path $tmp "a.m4a"
-          $mp4 = Join-Path $tmp "out.mp4"
-          $mkv = Join-Path $tmp "out.mkv"
-          $sampleCount = 13230
-          $dataBytes = $sampleCount * 2
-          $wms = New-Object IO.MemoryStream
-          $wbw = New-Object IO.BinaryWriter($wms)
-          $wbw.Write([Text.Encoding]::ASCII.GetBytes("RIFF"))
-          $wbw.Write([int](36 + $dataBytes))
-          $wbw.Write([Text.Encoding]::ASCII.GetBytes("WAVE"))
-          $wbw.Write([Text.Encoding]::ASCII.GetBytes("fmt "))
-          $wbw.Write([int]16)
-          $wbw.Write([int16]1)
-          $wbw.Write([int16]1)
-          $wbw.Write([int]44100)
-          $wbw.Write([int](44100 * 2))
-          $wbw.Write([int16]2)
-          $wbw.Write([int16]16)
-          $wbw.Write([Text.Encoding]::ASCII.GetBytes("data"))
-          $wbw.Write([int]$dataBytes)
-          for ($n = 0; $n -lt $sampleCount; $n++) {
-            $sample = [int16]([Math]::Sin(2.0 * [Math]::PI * 440.0 * $n / 44100.0) * 12000)
-            $wbw.Write($sample)
+              $rJpg = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, "-frames:v", "1", "-update", "1", "-q:v", "2", $jpg)
+              if (($rJpg.ExitCode -ne 0) -or (-not (Test-Path $jpg))) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] BMP->JPG failed: $($rJpg.StdErr)" }
+              }
+              $rPng = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, "-frames:v", "1", "-update", "1", $png)
+              if (($rPng.ExitCode -ne 0) -or (-not (Test-Path $png))) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] BMP->PNG failed: $($rPng.StdErr)" }
+              }
+
+              # 4. Pure binary 0.3s WAV -> AAC -> MP4 FastStart & MKV mux + ffprobe JSON probe
+              $wav = Join-Path $tmp "a.wav"
+              $m4a = Join-Path $tmp "a.m4a"
+              $mp4 = Join-Path $tmp "out.mp4"
+              $mkv = Join-Path $tmp "out.mkv"
+              $sampleCount = 13230
+              $dataBytes = $sampleCount * 2
+              $wms = New-Object IO.MemoryStream
+              $wbw = New-Object IO.BinaryWriter($wms)
+              $wbw.Write([Text.Encoding]::ASCII.GetBytes("RIFF"))
+              $wbw.Write([int](36 + $dataBytes))
+              $wbw.Write([Text.Encoding]::ASCII.GetBytes("WAVE"))
+              $wbw.Write([Text.Encoding]::ASCII.GetBytes("fmt "))
+              $wbw.Write([int]16)
+              $wbw.Write([int16]1)
+              $wbw.Write([int16]1)
+              $wbw.Write([int]44100)
+              $wbw.Write([int](44100 * 2))
+              $wbw.Write([int16]2)
+              $wbw.Write([int16]16)
+              $wbw.Write([Text.Encoding]::ASCII.GetBytes("data"))
+              $wbw.Write([int]$dataBytes)
+              for ($n = 0; $n -lt $sampleCount; $n++) {
+                $wbw.Write([int16]([Math]::Sin(2.0 * [Math]::PI * 440.0 * $n / 44100.0) * 12000))
+              }
+              [IO.File]::WriteAllBytes($wav, $wms.ToArray())
+              $wbw.Dispose(); $wms.Dispose()
+
+              $rAac = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $wav, "-c:a", "aac", $m4a)
+              if (($rAac.ExitCode -ne 0) -or (-not (Test-Path $m4a))) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] WAV->M4A failed: $($rAac.StdErr)" }
+              }
+              $rMp4 = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", "-movflags", "+faststart", $mp4)
+              if (($rMp4.ExitCode -ne 0) -or (-not (Test-Path $mp4))) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] MP4 FastStart failed: $($rMp4.StdErr)" }
+              }
+              $rMkv = Invoke-SafeBin $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", $mkv)
+              if (($rMkv.ExitCode -ne 0) -or (-not (Test-Path $mkv))) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] MKV Mux failed: $($rMkv.StdErr)" }
+              }
+              $rPrb = Invoke-SafeBin $fp @("-hide_banner", "-loglevel", "error", "-show_format", "-of", "json", $mp4)
+              if ($rPrb.ExitCode -ne 0) {
+                return [PSCustomObject]@{ Ok=$false; Msg="[$Tag] ffprobe JSON failed: $($rPrb.StdErr)" }
+              }
+
+              return [PSCustomObject]@{ Ok=$true; Msg="OK" }
+            }
+            finally {
+              if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+            }
           }
-          [IO.File]::WriteAllBytes($wav, $wms.ToArray())
-          $wbw.Dispose(); $wms.Dispose()
 
-          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $wav, "-c:a", "aac", $m4a) "WAV->M4A" | Out-Null
-          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", "-movflags", "+faststart", $mp4) "MP4 FastStart" | Out-Null
-          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", $mkv) "MKV Mux" | Out-Null
-          Assert-Run $fp @("-hide_banner", "-loglevel", "error", "-show_format", "-of", "json", $mp4) "ffprobe JSON" | Out-Null
+          $chosenDir = ""
+          $chosenMode = ""
 
-          $ffMB = [Math]::Round((Get-Item $ff).Length / 1MB, 2)
-          $fpMB = [Math]::Round((Get-Item $fp).Length / 1MB, 2)
-          $totalMB = [Math]::Round(($ffMB + $fpMB), 2)
-          Write-Host "ALL SMOKE TESTS PASS! ffmpeg.exe=$ffMB MB, ffprobe.exe=$fpMB MB, Total=$totalMB MB" -ForegroundColor Green
+          if ($env:ENABLE_UPX -ne "false") {
+            $resUpx = Test-FfmpegPair "stage/upx" "UPX"
+            if ($resUpx.Ok) {
+              $chosenDir = "stage/upx"
+              $chosenMode = "UPX Compressed"
+              Write-Host "UPX 压缩版全链路 Windows 实测 PASS！" -ForegroundColor Green
+            }
+            else {
+              Write-Warning "UPX 压缩版在 Windows 实测未通过，自动回退未加壳极简版。原因：$($resUpx.Msg)"
+            }
+          }
 
-      - name: Upload Tiny FFmpeg Artifact
+          if ([string]::IsNullOrEmpty($chosenDir)) {
+            $resRaw = Test-FfmpegPair "stage/raw" "RAW"
+            if (-not $resRaw.Ok) {
+              Write-Error $resRaw.Msg
+              exit 1
+            }
+            $chosenDir = "stage/raw"
+            $chosenMode = "Uncompressed Stripped Static"
+            Write-Host "原生静态精简版全链路 Windows 实测 PASS！" -ForegroundColor Green
+          }
+
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          Copy-Item (Join-Path $chosenDir "ffmpeg.exe") "dist/ffmpeg.exe" -Force
+          Copy-Item (Join-Path $chosenDir "ffprobe.exe") "dist/ffprobe.exe" -Force
+
+          $ffMB = [Math]::Round((Get-Item "dist/ffmpeg.exe").Length / 1MB, 2)
+          $fpMB = [Math]::Round((Get-Item "dist/ffprobe.exe").Length / 1MB, 2)
+          $totMB = [Math]::Round(($ffMB + $fpMB), 2)
+
+          $summary = @(
+            "### StreamForge DL Tiny FFmpeg Build Succeeded",
+            "",
+            "| File | Size | Mode |",
+            "| :--- | :--- | :--- |",
+            "| `ffmpeg.exe` | **$ffMB MB** | $chosenMode |",
+            "| `ffprobe.exe` | **$fpMB MB** | $chosenMode |",
+            "| **Total** | **$totMB MB** | Zero external DLLs, Smoke Test PASS |"
+          ) -join "`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+          Write-Host "FINAL ARTIFACT READY: ffmpeg.exe=$ffMB MB, ffprobe.exe=$fpMB MB, Total=$totMB MB ($chosenMode)" -ForegroundColor Green
+
+      - name: Upload Final Tiny FFmpeg Artifact
         uses: actions/upload-artifact@v4
         with:
           name: StreamForgeDL-Tiny-FFmpeg-Win64
