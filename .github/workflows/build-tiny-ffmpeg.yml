@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ffmpeg_branch:
-        description: 'FFmpeg 分支或标签 (默认 master，兼容最新 GCC 16 与 AV1/Opus)'
+        description: 'FFmpeg 分支或标签 (默认 master，兼容最新 GCC 与 AV1/Opus)'
         required: true
         default: 'master'
       enable_upx:
@@ -55,7 +55,7 @@ jobs:
           # 专供 StreamForge DL (yt-dlp + N_m3u8DL-CLI) 的 UCRT64 静态裁剪构建：
           # - 使用原生 Win32 线程 (--disable-pthreads --enable-w32threads)，彻底消除 libwinpthread-1.dll 依赖
           # - 保留全部原生解封装器/封装器/码流解析器/比特流滤镜（完整支持 AV1/HEVC/H.264/VP9/Opus/AAC/HLS/DASH/MP4/MKV/WebM/TS 流拷贝）
-          # - 仅保留封面转码 (WebP/PNG/JPG)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/FLAC/ALAC) 所需编解码器
+          # - 仅保留封面转码 (WebP/PNG/JPG/BMP)、字幕转换 (SRT/VTT/ASS) 与音频提取 (AAC/FLAC/ALAC) 所需编解码器
           # - 彻底剔除巨型视频编码器、avdevice 与重型滤镜，使双文件总体积压至 ~6-9 MB
           ./configure \
             --arch=x86_64 \
@@ -86,9 +86,9 @@ jobs:
             --disable-decoders \
             --enable-decoder=webp,png,mjpeg,gif,bmp,aac,aac_latm,opus,vorbis,flac,mp3,mp3float,alac,ac3,eac3,pcm_s16le,pcm_s24le,pcm_f32le,srt,subrip,webvtt,ass,ssa,mov_text,text \
             --disable-filters \
-            --enable-filter=aresample,aformat,anull,anullsrc,null,nullsrc,scale,format,copy,crop,color,sine,fps,setpts,asetpts,atrim,trim \
+            --enable-filter=aresample,aformat,anull,null,scale,format,copy,crop,fps,setpts,asetpts,atrim,trim \
             --extra-cflags="-Os -ffunction-sections -fdata-sections" \
-            --extra-ldflags="-static -Wl,--gc-sections -s" \
+            --extra-ldflags="-static -static-libgcc -Wl,--gc-sections -s" \
             || { echo "=== configure 失败，输出 config.log 末尾 ==="; tail -n 80 ffbuild/config.log; exit 1; }
 
           make -j"$(nproc)" ffmpeg.exe ffprobe.exe
@@ -130,7 +130,7 @@ jobs:
           echo "=== 最终成品体积 ==="
           ls -lh dist/
 
-      - name: End-to-End Smoke Test (Cover + MP4 FastStart + MKV + FFprobe)
+      - name: End-to-End Smoke Test (No-lavfi Cover + MP4 FastStart + MKV + FFprobe)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -139,27 +139,87 @@ jobs:
           $tmp = Join-Path $env:TEMP "tiny_ff_smoke"
           New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
-          & $ff -hide_banner -version
-          if ($LASTEXITCODE -ne 0) { throw "ffmpeg -version failed" }
-          & $fp -hide_banner -version
-          if ($LASTEXITCODE -ne 0) { throw "ffprobe -version failed" }
+          function Assert-Run([string]$Exe, [string[]]$CliArgs, [string]$Label) {
+            $output = & $Exe @CliArgs 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "[$Label] 失败，输出：" -ForegroundColor Red
+              $output | ForEach-Object { Write-Host $_ }
+              throw "$Label failed with exit code $LASTEXITCODE"
+            }
+            return ($output -join "`n")
+          }
 
-          # 1. 封面 PNG -> JPG 转码
-          $png = Join-Path $tmp "c.png"
+          Assert-Run $ff @("-hide_banner", "-version") "ffmpeg -version" | Out-Null
+          Assert-Run $fp @("-hide_banner", "-version") "ffprobe -version" | Out-Null
+
+          # 校验关键编解码器/解析器已编入（WebP 封面解码 + AV1/Opus 解析）
+          $decoders = Assert-Run $ff @("-hide_banner", "-decoders") "ffmpeg -decoders"
+          if ($decoders -notmatch "\bwebp\b") { throw "webp decoder missing" }
+          $parsers = Assert-Run $ff @("-hide_banner", "-parsers") "ffmpeg -parsers"
+          if ($parsers -notmatch "\bav1\b" -or $parsers -notmatch "\bopus\b") { throw "av1/opus parser missing" }
+
+          # 1. 纯内存生成 16x16 24-bit BMP（完全不依赖已裁剪的 avdevice/lavfi）并验证转 JPG/PNG
+          $bmp = Join-Path $tmp "c.bmp"
           $jpg = Join-Path $tmp "c.jpg"
-          & $ff -hide_banner -loglevel error -y -f lavfi -i "color=c=blue:s=64x64:d=0.1" -frames:v 1 $png
-          & $ff -hide_banner -loglevel error -y -i $png $jpg
-          if (-not (Test-Path $jpg)) { throw "cover convert failed" }
+          $png = Join-Path $tmp "c.png"
+          $ms = New-Object IO.MemoryStream
+          $bw = New-Object IO.BinaryWriter($ms)
+          $bw.Write([Text.Encoding]::ASCII.GetBytes("BM"))
+          $bw.Write([int](54 + 16 * 16 * 3))
+          $bw.Write([int]0)
+          $bw.Write([int]54)
+          $bw.Write([int]40)
+          $bw.Write([int]16)
+          $bw.Write([int]16)
+          $bw.Write([int16]1)
+          $bw.Write([int16]24)
+          $bw.Write([int]0)
+          $bw.Write([int](16 * 16 * 3))
+          $bw.Write([int]2835)
+          $bw.Write([int]2835)
+          $bw.Write([int]0)
+          $bw.Write([int]0)
+          for ($i = 0; $i -lt 16 * 16; $i++) { $bw.Write([byte]220); $bw.Write([byte]120); $bw.Write([byte]40) }
+          [IO.File]::WriteAllBytes($bmp, $ms.ToArray())
+          $bw.Dispose(); $ms.Dispose()
 
-          # 2. 音频生成 + MP4 FastStart 封装 + MKV 封装 + ffprobe JSON 探测
+          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, $jpg) "BMP->JPG" | Out-Null
+          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $bmp, $png) "BMP->PNG" | Out-Null
+          if (-not (Test-Path $jpg) -or -not (Test-Path $png)) { throw "cover convert output missing" }
+
+          # 2. 纯内存生成 0.3s 44.1kHz 16-bit 单声道 WAV 并验证 AAC 编码 + MP4 FastStart + MKV 混流 + ffprobe JSON
+          $wav = Join-Path $tmp "a.wav"
           $m4a = Join-Path $tmp "a.m4a"
           $mp4 = Join-Path $tmp "out.mp4"
           $mkv = Join-Path $tmp "out.mkv"
-          & $ff -hide_banner -loglevel error -y -f lavfi -i "sine=frequency=440:duration=0.3" -c:a aac $m4a
-          & $ff -hide_banner -loglevel error -y -i $m4a -c copy -movflags +faststart $mp4
-          & $ff -hide_banner -loglevel error -y -i $m4a -c copy $mkv
-          & $fp -hide_banner -loglevel error -show_format -of json $mp4 | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "ffprobe json probe failed" }
+          $sampleCount = 13230
+          $dataBytes = $sampleCount * 2
+          $wms = New-Object IO.MemoryStream
+          $wbw = New-Object IO.BinaryWriter($wms)
+          $wbw.Write([Text.Encoding]::ASCII.GetBytes("RIFF"))
+          $wbw.Write([int](36 + $dataBytes))
+          $wbw.Write([Text.Encoding]::ASCII.GetBytes("WAVE"))
+          $wbw.Write([Text.Encoding]::ASCII.GetBytes("fmt "))
+          $wbw.Write([int]16)
+          $wbw.Write([int16]1)
+          $wbw.Write([int16]1)
+          $wbw.Write([int]44100)
+          $wbw.Write([int](44100 * 2))
+          $wbw.Write([int16]2)
+          $wbw.Write([int16]16)
+          $wbw.Write([Text.Encoding]::ASCII.GetBytes("data"))
+          $wbw.Write([int]$dataBytes)
+          for ($n = 0; $n -lt $sampleCount; $n++) {
+            $sample = [int16]([Math]::Sin(2.0 * [Math]::PI * 440.0 * $n / 44100.0) * 12000)
+            $wbw.Write($sample)
+          }
+          [IO.File]::WriteAllBytes($wav, $wms.ToArray())
+          $wbw.Dispose(); $wms.Dispose()
+
+          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $wav, "-c:a", "aac", $m4a) "WAV->M4A" | Out-Null
+          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", "-movflags", "+faststart", $mp4) "MP4 FastStart" | Out-Null
+          Assert-Run $ff @("-hide_banner", "-loglevel", "error", "-y", "-i", $m4a, "-c", "copy", $mkv) "MKV Mux" | Out-Null
+          Assert-Run $fp @("-hide_banner", "-loglevel", "error", "-show_format", "-of", "json", $mp4) "ffprobe JSON" | Out-Null
 
           $ffMB = [Math]::Round((Get-Item $ff).Length / 1MB, 2)
           $fpMB = [Math]::Round((Get-Item $fp).Length / 1MB, 2)
